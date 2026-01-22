@@ -116,7 +116,10 @@ class Eagle3DraftModel(PreTrainedModel, ABC):
 
     @torch.no_grad()
     def load_embedding(
-        self, model_path: str, embedding_key: str = "model.embed_tokens.weight"
+        self, 
+        model_path: str, 
+        embedding_key: str = "model.embed_tokens.weight",
+        starvla_checkpoint_name: Optional[str] = None
     ) -> None:
         """
         Load the embedding of the draft model.
@@ -124,7 +127,24 @@ class Eagle3DraftModel(PreTrainedModel, ABC):
         Args:
             model_path (str): Path to the target model. Can be either a Hugging Face
             repository ID or a local directory path containing the model files.
+            embedding_key (str): The key of the embedding weight to load from the target model.
+            starvla_checkpoint_name (str, optional): If provided, loads embedding from VLA checkpoint
+                at model_path/starvla_checkpoint_name (e.g., 'steps_30000_pytorch_model.pt').
         """
+        # Handle VLA checkpoint loading
+        if starvla_checkpoint_name is not None:
+            model_path = os.path.join(model_path, "checkpoints")
+            vla_checkpoint_path = os.path.join(model_path, starvla_checkpoint_name)
+            if os.path.exists(vla_checkpoint_path):
+                state_dict = torch.load(vla_checkpoint_path, map_location="cpu")
+                self.embed_tokens.weight.copy_(state_dict[embedding_key])
+                return
+            else:
+                raise FileNotFoundError(
+                    f"VLA checkpoint not found at {vla_checkpoint_path}"
+                )
+        
+        # Original embedding loading logic
         if os.path.exists(model_path):
             # model_path is a local directory
             # check if there is file ending with index.json

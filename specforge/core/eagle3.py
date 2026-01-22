@@ -284,8 +284,10 @@ class QwenVLOnlineEagle3Model(Eagle3Model):
             attention_mask: (batch, seq_len)
             loss_mask: (batch, seq_len)
             device: the device to run the target model, if None, use the input_ids device
-            pixel_values: image pixel values, used for VLM models
-            image_grid_thw: image grid thw, used for VLM models
+            pixel_values: image pixel values, used for VLM/VLA models
+            image_grid_thw: image grid thw, used for VLM/VLA models
+                           For single image: (batch, 3) or (1, 3)
+                           For multi-image (VLA): (batch, num_images, 3) or (num_images, 3)
 
         Returns:
             hidden_states: (batch, seq_len, 3*hidden_size)
@@ -390,8 +392,10 @@ class QwenVLOnlineEagle3Model(Eagle3Model):
             loss_mask: (batch, seq_len)
             past_key_values: We dont use this past_key_values in eagle3, but keep it for compatibility. We control kvcache by cache_hidden.
             position_ids: (batch, seq_len)
-            pixel_values: batch image pixel values, used for VLM models
-            image_grid_thw: (batch, 3), image grid thw, used for VLM models
+            pixel_values: batch image pixel values, used for VLM/VLA models
+            image_grid_thw: image grid thw, used for VLM/VLA models
+                           For single image (VLM): (batch, 3) or (1, 3)
+                           For multi-image (VLA): (batch, num_images, 3) or (num_images, 3)
         """
         # Step 0: prepare data with the target model
         hidden_states, target, loss_mask, input_ids = self._prepare_data(

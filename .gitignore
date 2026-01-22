@@ -65,6 +65,8 @@ db.sqlite3-journal
 instance/
 .webassets-cache
 
+examples/run_qwen2.5_3b_fast_vl_eagle3_online_tmp.sh
+
 # Scrapy stuff:
 .scrapy
 

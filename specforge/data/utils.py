@@ -236,6 +236,7 @@ def prepare_dp_dataloaders(
     pin_memory: Optional[bool] = False,
     shuffle: Optional[bool] = False,
     is_vlm: Optional[bool] = False,
+    is_vla: Optional[bool] = False,
     prefetch_factor: Optional[int] = 2,
     **dataloader_kwargs,
 ) -> DataLoader:
@@ -260,7 +261,7 @@ def prepare_dp_dataloaders(
     sampler = DistributedSampler(
         dataset, num_replicas=world_size, rank=rank, shuffle=shuffle
     )
-    if is_vlm:
+    if is_vlm or is_vla:
         datacollator_cls = VlmDataCollatorWithPadding
     else:
         datacollator_cls = DataCollatorWithPadding

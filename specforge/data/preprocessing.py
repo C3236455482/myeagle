@@ -282,6 +282,126 @@ def preprocess_vlm_conversations(
     return results
 
 
+def preprocess_vla_conversations(
+    processor: ImageProcessingMixin,
+    examples: Dict[str, List],
+    chat_template: ChatTemplate,
+    max_length: int = 2048,
+) -> Dict[str, List[torch.Tensor]]:
+    """
+    Preprocess a batch of VLA (Vision-Language-Action) examples.
+
+    Args:
+        processor: The image processor to use for processing images.
+        examples: A dictionary containing:
+            - images: List of image paths (can be list of lists for multi-view)
+            - instruction: List of task instructions
+            - action_tokens: List of action token strings (already formatted as "<robot_action_X>")
+        chat_template: The chat template to use for formatting the conversations.
+        max_length: The maximum length of the tokenized input.
+        data_root: Root directory for resolving relative image paths.
+
+    Returns:
+        A dictionary containing:
+            - input_ids: List of tokenized input IDs.
+            - loss_mask: List of loss masks indicating which tokens should contribute to the loss.
+            - attention_mask: List of attention masks.
+            - pixel_values: List of pixel values for images in the examples.
+            - image_grid_thw: List of image grid tensors.
+    """
+    system_prompt = chat_template.system_prompt
+
+    # prepare result
+    results = {
+        "input_ids": [],
+        "loss_mask": [],
+        "attention_mask": [],
+        "pixel_values": [],
+        "image_grid_thw": [],
+    }
+
+    # Process each VLA example
+    batch_size = len(examples["instruction"])
+    for i in range(batch_size):
+        instruction = examples["instruction"][i]
+        action_tokens = examples["action_tokens"][i]
+        image_paths = examples["images"][i]
+        
+        assert isinstance(image_paths, list), "Each example's images should be a list of image paths"
+        
+        
+        # Construct messages for VLA:
+        # User: images + instruction
+        # Assistant: action_tokens
+        messages = [{"role": "system", "content": system_prompt}]
+        
+        # User message with images and instruction
+        user_content = []
+        for img in image_paths:
+            user_content.append({"type": "image", "image": img})
+        user_content.append({"type": "text", "text": instruction})
+        
+        messages.append({"role": "user", "content": user_content})
+        
+        # Assistant message with action tokens
+        messages.append({"role": "assistant", "content": action_tokens})
+
+        conversation = processor.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        
+        # Get vision info using qwen_vl_utils
+        if not HAS_QWEN_VL_UTILS:
+            raise ImportError(
+                "qwen_vl_utils is required for VLA preprocessing but is not installed. "
+                "Please install it to use VLA features."
+            )
+        image_inputs, video_inputs = process_vision_info(messages)
+        assert image_inputs is not None, "image_inputs must not be None"
+
+        encoding = processor(
+            text=[conversation],
+            images=image_inputs,
+            videos=video_inputs,
+            max_length=max_length,
+            truncation=True,
+            return_tensors="pt",
+            return_offsets_mapping=True,
+            add_special_tokens=False,
+        )
+        input_ids = encoding.input_ids[0]
+        offsets = encoding.offset_mapping[0]
+        pixel_values = encoding.pixel_values
+        # For batch_size=1, processor may return [num_images, 3] directly
+        # or [1, num_images, 3]. Handle both cases:
+        if encoding.image_grid_thw.dim() == 3:
+            # Shape is [batch_size, num_images, 3]
+            image_grid_thw = encoding.image_grid_thw[0]  # -> [num_images, 3]
+        else:
+            # Shape is already [num_images, 3]
+            image_grid_thw = encoding.image_grid_thw
+
+        assert image_grid_thw.shape[0] == 2,  "Expected 2 images per VLA example"
+        # get conversation with image info for loss mask generation
+        decoded_conversation = processor.tokenizer.decode(
+            encoding.input_ids[0], skip_special_tokens=False
+        )
+
+        # Apply loss mask
+        loss_mask = _apply_loss_mask_from_chat_template(
+            decoded_conversation, offsets, chat_template
+        )
+
+        results["input_ids"].append(input_ids[None, :])
+        results["loss_mask"].append(loss_mask[None, :])
+        results["attention_mask"].append(torch.ones_like(loss_mask)[None, :])
+        results["pixel_values"].append(pixel_values)
+        results["image_grid_thw"].append(image_grid_thw)
+    return results
+
+
 def build_eagle3_dataset(
     dataset: HFDataset,
     tokenizer: PreTrainedTokenizer,
@@ -294,6 +414,7 @@ def build_eagle3_dataset(
     is_vlm: Optional[bool] = False,
     processor: Optional[ImageProcessingMixin] = None,
     is_preformatted: Optional[bool] = False,
+    is_vla: Optional[bool] = False,
 ) -> HFDataset:
     """
     build eagle3 dataset
@@ -319,12 +440,14 @@ def build_eagle3_dataset(
                         the assistant spans for loss mask generation.
                         If True, expects "text" column with ready-to-train text.
                         If False, expects "conversations" column with ShareGPT format.
+        is_vla: Whether the dataset is for VLA (Vision-Language-Action) models.
+                If True, expects "images", "instruction", and "action_tokens" columns.
 
     Returns:
         The processed HF dataset.
     """
-    if is_vlm:
-        assert processor is not None, "processor must be provided when is_vlm is True"
+    if is_vlm or is_vla:
+        assert processor is not None, "processor must be provided when is_vlm or is_vla is True"
 
     # Validate chat_template requirement
     if chat_template is None:
@@ -341,7 +464,15 @@ def build_eagle3_dataset(
 
     def preprocess_function(examples):
         # Handle different dataset formats
-        if is_vlm:
+        if is_vla:
+            # VLA format: images, instruction, action_tokens
+            processed = preprocess_vla_conversations(
+                processor,
+                examples,
+                template,
+                max_length,
+            )
+        elif is_vlm:
             processed = preprocess_vlm_conversations(
                 processor,
                 examples,
@@ -397,9 +528,9 @@ def build_eagle3_dataset(
         )
 
     # adjust batch size based on dataset type
-    if is_vlm:
+    if is_vlm or is_vla:
         batch_size = (
-            200  # reduce batch size for VLM datasets to avoid PyArrow offset overflow
+            200  # reduce batch size for VLM/VLA datasets to avoid PyArrow offset overflow
         )
     else:
         batch_size = 1000  # default for conversations
@@ -594,3 +725,75 @@ def process_token_dict_to_mappings(
     t2d = torch.tensor(t2d)
 
     return d2t, t2d
+
+
+def generate_vla_vocab_mapping_file(
+    action_token_min: int,
+    action_token_max: int,
+    target_vocab_size: int,
+    cache_dir: str = "./cache/vocab_mapping",
+    cache_key: str = "vocab_mapping",
+) -> str:
+    """
+    Generate a vocab mapping file for VLA training.
+    
+    For VLA models (e.g., QwenFast), the draft model only needs to predict action tokens,
+    not language tokens. We know the exact range of action tokens beforehand (e.g., 
+    <robot_action_0> to <robot_action_N>), so we can directly create the vocab mapping
+    without needing to count token frequencies in the dataset.
+    
+    Args:
+        action_token_min: Minimum action token ID in the target vocab (inclusive)
+        action_token_max: Maximum action token ID in the target vocab (inclusive)
+        target_vocab_size: The target vocabulary size
+        cache_dir: The directory to use for caching the vocab mapping file
+        cache_key: The key to use for caching the vocab mapping file
+    
+    Returns:
+        The path to the vocab mapping file.
+    
+    Example:
+        For Qwen2.5-VL with Fast tokenizer:
+        - action_token_min = 151665 (<robot_action_0>)
+        - action_token_max = 153712 (<robot_action_2047>)
+        - This gives us 2048 action tokens
+    """
+    # prepare cache directory
+    os.makedirs(cache_dir, exist_ok=True)
+    vocab_mapping_path = os.path.join(cache_dir, f"{cache_key}.pt")
+
+    if os.path.exists(vocab_mapping_path):
+        print(f"Loading VLA vocab mapping from cached file: {vocab_mapping_path}")
+        return vocab_mapping_path
+
+    # Create mapping for action tokens only
+    # All action tokens in the range [action_token_min, action_token_max] will be kept
+    num_action_tokens = action_token_max - action_token_min + 1
+    print(f"Creating VLA vocab mapping for {num_action_tokens} action tokens")
+    print(f"Action token range: [{action_token_min}, {action_token_max}]")
+    
+    # used_tokens: list of action token IDs in sorted order
+    used_tokens = list(range(action_token_min, action_token_max + 1))
+    
+    # d2t (draft-to-target): maps draft token index to target token ID
+    # draft index i maps to action token (action_token_min + i)
+    # d2t[i] = (action_token_min + i) - i = action_token_min
+    d2t = [action_token_min for _ in range(num_action_tokens)]
+    
+    # t2d (target-to-draft): boolean array indicating which target tokens are used
+    # Only action tokens are marked as True
+    t2d = [False] * target_vocab_size
+    for token_id in used_tokens:
+        t2d[token_id] = True
+    
+    d2t = torch.tensor(d2t)
+    t2d = torch.tensor(t2d)
+    
+    vocab_mapping = {
+        "d2t": d2t,
+        "t2d": t2d,
+    }
+    torch.save(vocab_mapping, vocab_mapping_path)
+    print(f"Saved VLA vocab mapping to: {vocab_mapping_path}")
+    print(f"Draft vocab size: {num_action_tokens}")
+    return vocab_mapping_path
